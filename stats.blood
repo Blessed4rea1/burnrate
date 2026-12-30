@@ -1,0 +1,85 @@
+/// Aggregates requests and does the error-budget arithmetic.
+namespace burnrate
+
+/// Parts per million: a 99.9% target is 999_000.
+pub const PPM: u64 = 1_000_000
+
+pub struct Group {
+    pub route: str
+    pub total: u64
+    pub errors: u64
+    /// Latencies in milliseconds, sorted ascending by `summarize`.
+    pub ms: Vec<u64>
+}
+
+pub struct Summary {
+    pub all: Group
+    /// Worst first: most errors, then most traffic, then name.
+    pub routes: Vec<Group>
+    /// Non-blank lines that were in neither format.
+    pub skipped: u64
+}
+
+pub fn Group.empty(move route: str) -> Group { Group { route, total: 0, errors: 0, ms: [] } }
+
+/// Only 5xx burns the budget: a 4xx is the caller's fault.
+pub fn Group.add(mut g: Group, r: Request) {
+    g.total += 1
+    if r.status >= 500 { g.errors += 1 }
+    if r.ms is .Some(ms) { g.ms.push(ms) }
+}
+
+/// Nearest-rank percentile of an ascending list; `.None` when there are no samples.
+pub fn percentile(sorted: Vec<u64>, pct: u64) -> Option<u64> requires pct >= 1 && pct <= 100 {
+    if sorted.is_empty() { return .None }
+    let rank = (sorted.len() * pct + 99) / 100
+    .Some(sorted[rank - 1])
+}
+
+/// Burn rate in hundredths, rounded up: 100 means errors arrive exactly as fast as the target allows.
+pub fn burn_centi(errors: u64, total: u64, target_ppm: u64) -> u64 requires target_ppm < PPM {
+    if total == 0 { return 0 }
+    let allowed = total * (PPM - target_ppm)
+    (errors * PPM * 100 + allowed - 1) / allowed
+}
+
+/// Availability in parts per million, rounded down so it never flatters the service.
+pub fn availability_ppm(errors: u64, total: u64) -> u64 requires errors <= total {
+    if total == 0 { return PPM }
+    (total - errors) * PPM / total
+}
+
+pub fn summarize(text: str) -> Summary needs { std.sys.Random } fails { std.sys.IoError } {
+    let all = Group.empty("(all)")
+    let routes: Vec<Group> = []
+    // Routes come from outside, so the map is keyed to resist hash flooding.
+    let index: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let skipped: u64 = 0
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if parse_line(line) is .Some(r) {
+            all.add(r)
+            let at = index.get_cloned_str(r.route) ?? routes.len()
+            if at == routes.len() {
+                index.insert(r.route.clone(), at)
+                routes.push(Group.empty(r.route.clone()))
+            }
+            routes[at].add(r)
+        } else {
+            skipped += 1
+        }
+    }
+    all.ms.sort()
+    for g in mut routes { g.ms.sort() }
+    routes.sort_by { a, b =>
+        match b.errors.cmp(a.errors) {
+            .Equal => match b.total.cmp(a.total) {
+                .Equal => a.route.cmp(b.route),
+                o => o,
+            },
+            o => o,
+        }
+    }
+    Summary { all, routes, skipped }
+}

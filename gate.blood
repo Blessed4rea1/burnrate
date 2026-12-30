@@ -1,0 +1,46 @@
+/// The decision: does this log pass the objective, breach it, or hold too little data to say?
+namespace burnrate
+
+@derive(Copy)
+pub struct Policy {
+    pub target_ppm: u64
+    /// Hundredths: 100 allows a burn rate of 1.00x.
+    pub max_burn_centi: u64
+    /// Zero turns the latency gate off.
+    pub p95_ms: u64
+    pub min_requests: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Pass
+    Breach
+    /// Too little evidence. Kept apart from `Pass` so an empty log can't approve a release.
+    NoData
+}
+
+pub fn judge(all: Group, p: Policy) -> Verdict {
+    if all.total == 0 || all.total < p.min_requests { return .NoData }
+    if burn_centi(all.errors, all.total, p.target_ppm) > p.max_burn_centi { return .Breach }
+    if p.p95_ms == 0 { return .Pass }
+    match percentile(all.ms, 95) {
+        .None => .NoData,
+        .Some(p95) => if p95 > p.p95_ms { .Breach } else { .Pass },
+    }
+}
+
+pub fn Verdict.exit_code(v: Verdict) -> u8 {
+    match v {
+        .Pass => 0,
+        .Breach => 1,
+        .NoData => 2,
+    }
+}
+
+pub fn Verdict.label(v: Verdict) -> str {
+    match v {
+        .Pass => "PASS",
+        .Breach => "BREACH",
+        .NoData => "NO DATA",
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "burnrate"
+    version: "0.1.0"
+    entry: "burnrate.main"
+}

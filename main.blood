@@ -1,0 +1,71 @@
+/// `burnrate`: fail a deploy when an access log shows the error budget burning too fast.
+namespace burnrate
+
+/// Exit codes: 0 pass, 1 objective breached, 2 bad input or not enough data.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(help: "Availability target in percent", default: "99.9")
+    slo: str,
+    @cli.Command(help: "Highest burn rate that passes", default: "1.0")
+    max_burn: str,
+    @cli.Command(help: "Highest p95 latency that passes, in ms (0 = off)", default: "0")
+    p95_ms: u64,
+    @cli.Command(help: "Fewest requests needed for a verdict", default: "1")
+    min_requests: u64,
+    @cli.Command(help: "Routes to list in the table", default: "10")
+    top: u64,
+    @cli.Command(help: "Print JSON instead of a table")
+    json: bool,
+    @cli.Command(positional: true, help: "Log file, or - for stdin")
+    file: str,
+}
+
+/// `.None` when a number is malformed or the target leaves no budget to burn.
+pub fn policy_of(a: Args) -> Option<Policy> {
+    try {
+        let target_ppm = parse_scaled(a.slo, 4)?
+        let max_burn_centi = parse_scaled(a.max_burn, 2)?
+        if target_ppm >= PPM { return .None }
+        .Some(Policy { target_ppm, max_burn_centi, p95_ms: a.p95_ms, min_requests: a.min_requests })
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+priv fn read_log(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if file == "-" {
+        std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    } else {
+        std.sys.Fs.read_text(file)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    try {
+        let a = cli.parse_versioned<Args>("burnrate", "0.1.0", std.os.args())?
+        let .Some(policy) = policy_of(a) else {
+            std.sys.Stdio.eprintln("burnrate: --slo must be below 100 with up to 4 decimals, --max-burn up to 2")
+            return 2
+        }
+        let summary = summarize(read_log(a.file)?)?
+        let verdict = judge(summary.all, policy)
+        let out = if a.json {
+            render_json(summary, policy, verdict)
+        } else {
+            render_text(summary, policy, verdict, a.top)
+        }
+        std.sys.Stdio.write_out(out)?
+        verdict.exit_code()
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("burnrate: cannot read or write $p")
+            2
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("burnrate: the log is not valid UTF-8")
+            2
+        },
+        u => cli.report(u),
+    }
+}

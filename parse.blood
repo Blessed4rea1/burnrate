@@ -1,0 +1,109 @@
+/// Turns one access-log line into a `Request`. Two formats: JSON lines and nginx/Apache combined.
+namespace burnrate
+
+/// One served request. `ms` is `.None` when the log format carries no latency.
+pub struct Request {
+    pub route: str
+    pub status: u64
+    pub ms: Option<u64>
+}
+
+/// Reads a non-negative decimal as an integer scaled by `10^places`: `("99.9", 4)` is `999000`.
+/// Integer scaling keeps the gate exact, where a float could round a breach into a pass.
+pub fn parse_scaled(text: str, places: u64) -> u64 fails { std.Malformed, std.Overflow } {
+    if text.is_empty() { fail std.Malformed { at: 0 } }
+    let value: u64 = 0
+    let seen_dot = false
+    let digits: u64 = 0
+    let decimals: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '.' && !seen_dot {
+            seen_dot = true
+        } else if c >= '0' && c <= '9' {
+            if seen_dot && decimals == places { fail std.Malformed { at: i } }
+            if value > 1_000_000_000_000 { fail std.Overflow {} }
+            value = value * 10 + (c - '0').to_u64()
+            digits += 1
+            if seen_dot { decimals += 1 }
+        } else {
+            fail std.Malformed { at: i }
+        }
+    }
+    if digits == 0 { fail std.Malformed { at: 0 } }
+    for _ in decimals..places {
+        value *= 10
+    }
+    value
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return false }
+    }
+    !s.is_empty()
+}
+
+/// Drops the query string and folds numeric segments, so `/users/42?x=1` groups as `/users/:id`.
+pub fn normalize_route(path: str) -> str {
+    let out = ""
+    let first = true
+    let bare = (path.split_once("?") catch { std.NotFound {} => std.text.Pair { before: path.clone(), after: "" } }).before
+    for part in bare.split("/") {
+        if !first { out.push("/") }
+        first = false
+        if all_digits(part) { out.push(":id") } else { out.push(part) }
+    }
+    out
+}
+
+priv fn valid_status(status: u64) -> bool { status >= 100 && status <= 599 }
+
+/// A JSON line needs `path` and `status`; `ms` is optional.
+pub fn parse_json(line: str) -> Option<Request> {
+    try {
+        let bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(bytes.view_of())
+        let status = c.field("status")?.as_u64()?
+        let path = c.field("path")?.as_str()?
+        let ms = c.opt_u64("ms")?
+        if valid_status(status) {
+            .Some(Request { route: normalize_route(path), status, ms })
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Combined format; a trailing `$request_time` in seconds (`0.123`) is used as the latency.
+pub fn parse_combined(line: str) -> Option<Request> {
+    try {
+        let request = line.split_once("\"")?.after.split_once("\"")?
+        let words = request.before.split_whitespace()
+        let rest = request.after.split_whitespace()
+        if words.len() < 2 || rest.is_empty() { return .None }
+        let status = std.num.parse_u64(rest[0])?
+        if !valid_status(status) { return .None }
+        let last = rest[rest.len() - 1]
+        let ms: Option<u64> = if last.contains(".") {
+            try { .Some(parse_scaled(last, 3)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow {} => .None,
+            }
+        } else {
+            .None
+        }
+        .Some(Request { route: normalize_route(words[1]), status, ms })
+    } catch {
+        std.NotFound {} => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+/// Picks the format per line, so a file that mixes both still works.
+pub fn parse_line(line: str) -> Option<Request> {
+    if line.starts_with("{") { parse_json(line) } else { parse_combined(line) }
+}

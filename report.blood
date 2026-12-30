@@ -1,0 +1,115 @@
+/// Renders a `Summary` as a terminal table or as JSON.
+namespace burnrate
+
+@derive(std.Json)
+pub struct RouteJson {
+    pub route: str
+    pub requests: u64
+    pub errors: u64
+    pub burn_rate: str
+    pub p50_ms: Option<u64>
+    pub p95_ms: Option<u64>
+    pub p99_ms: Option<u64>
+}
+
+@derive(std.Json)
+pub struct ReportJson {
+    pub verdict: str
+    /// `null` when the log held no requests.
+    pub availability_percent: Option<str>
+    pub skipped_lines: u64
+    pub total: RouteJson
+    pub routes: Vec<RouteJson>
+}
+
+/// Writes `value / 10^places` in decimal: `fixed(1234, 2)` is `12.34`.
+pub fn fixed(value: u64, places: u64) -> str {
+    let scale: u64 = 1
+    for _ in 0..places { scale *= 10 }
+    let frac = "${value % scale}"
+    let out = "${value / scale}."
+    for _ in frac.len()..places { out.push("0") }
+    out.push(frac)
+    out
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    for _ in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// Log text can hold terminal escapes; show anything outside printable ASCII as `?`.
+pub fn printable(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 32 && c < 127 { c } else { '?' })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn availability_text(g: Group) -> Option<str> {
+    if g.total == 0 { return .None }
+    .Some(fixed(availability_ppm(g.errors, g.total), 4))
+}
+
+priv fn ms_text(ms: Vec<u64>, pct: u64) -> str {
+    match percentile(ms, pct) {
+        .Some(v) => "$v",
+        .None => "-",
+    }
+}
+
+priv fn row(g: Group, target_ppm: u64) -> str {
+    let out = ""
+    out.push(pad_left("${g.total}", 9))
+    out.push(pad_left("${g.errors}", 8))
+    out.push(pad_left("${fixed(burn_centi(g.errors, g.total, target_ppm), 2)}x", 11))
+    out.push(pad_left(ms_text(g.ms, 50), 7))
+    out.push(pad_left(ms_text(g.ms, 95), 7))
+    out.push(pad_left(ms_text(g.ms, 99), 7))
+    out.push("  ${printable(g.route)}\n")
+    out
+}
+
+pub fn render_text(s: Summary, p: Policy, v: Verdict, top: u64) -> str {
+    let avail = match availability_text(s.all) { .Some(a) => "${a}%", .None => "n/a" }
+    let out = "${v.label()}  availability ${avail}  target ${fixed(p.target_ppm, 4)}%\n\n"
+    out.push(" requests  errors  burn rate    p50    p95    p99  route\n")
+    out.push(row(s.all, p.target_ppm))
+    for i in 0..std.num.min(top, s.routes.len()) {
+        out.push(row(s.routes[i], p.target_ppm))
+    }
+    if s.routes.len() > top { out.push("\n${s.routes.len() - top} more routes not shown (--top)\n") }
+    if s.skipped > 0 { out.push("\n${s.skipped} unreadable lines skipped\n") }
+    out
+}
+
+priv fn route_json(g: Group, target_ppm: u64) -> RouteJson {
+    RouteJson {
+        route: g.route.clone(),
+        requests: g.total,
+        errors: g.errors,
+        burn_rate: fixed(burn_centi(g.errors, g.total, target_ppm), 2),
+        p50_ms: percentile(g.ms, 50),
+        p95_ms: percentile(g.ms, 95),
+        p99_ms: percentile(g.ms, 99),
+    }
+}
+
+/// Every route, whatever `--top` says: a machine reader can filter for itself.
+pub fn render_json(s: Summary, p: Policy, v: Verdict) -> str {
+    let routes: Vec<RouteJson> = []
+    for g in s.routes { routes.push(route_json(g, p.target_ppm)) }
+    let out = std.json.encode(ReportJson {
+        verdict: v.label(),
+        availability_percent: availability_text(s.all),
+        skipped_lines: s.skipped,
+        total: route_json(s.all, p.target_ppm),
+        routes,
+    })
+    out.push("\n")
+    out
+}

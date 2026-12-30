@@ -1,0 +1,160 @@
+/// Unit, property and end-to-end tests. Nothing here touches the real disk or terminal.
+namespace burnrate
+
+priv fn group(total: u64, errors: u64) -> Group {
+    Group { route: "/", total, errors, ms: [] }
+}
+
+priv fn policy(p95_ms: u64, min_requests: u64) -> Policy {
+    Policy { target_ppm: 999_000, max_burn_centi: 100, p95_ms, min_requests }
+}
+
+priv fn refuses(text: str, places: u64) -> bool {
+    try {
+        let _ = parse_scaled(text, places)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        std.Overflow {} => true,
+    }
+}
+
+test "decimals scale exactly" {
+    assert parse_scaled("99.9", 4)? == 999_000
+    assert parse_scaled("0.123", 3)? == 123
+    assert parse_scaled("7", 2)? == 700
+}
+
+test "bad decimals are refused" {
+    for s in ["", ".", "-1", "1.2.3", "9x", "99.99999", "99999999999999999999"] {
+        assert refuses(s, 4)
+    }
+}
+
+test "routes lose queries and numeric ids" {
+    assert normalize_route("/users/42/orders/7?x=1") == "/users/:id/orders/:id"
+    assert normalize_route("/v2/health") == "/v2/health"
+    assert normalize_route("/") == "/"
+}
+
+test "reads a JSON line" {
+    let .Some(r) = parse_line("{\"path\":\"/pay\",\"status\":503,\"ms\":41}") else { assert false; return }
+    assert r.route == "/pay" && r.status == 503 && r.ms == .Some(41)
+}
+
+test "reads a combined line with request time" {
+    let .Some(r) = parse_line("10.0.0.1 - - [30/Dec/2026:10:00:00 +0000] \"GET /a/9 HTTP/1.1\" 200 512 \"-\" \"curl/8.1\" 0.250") else { assert false; return }
+    assert r.route == "/a/:id" && r.status == 200 && r.ms == .Some(250)
+}
+
+test "a combined line without a request time has no latency" {
+    let .Some(r) = parse_line("h - - [d] \"GET / HTTP/1.1\" 200 5 \"-\" \"Mozilla/5.0\"") else { assert false; return }
+    assert r.ms is .None
+}
+
+test "rubbish is not a request" {
+    for s in ["hello", "{", "{\"path\":\"/\"}", "{\"path\":\"/\",\"status\":9}", "\"\"", "x \"GET / H\" abc"] {
+        assert parse_line(s) is .None
+    }
+}
+
+test "burn rate at, under and over budget" {
+    assert burn_centi(1, 1000, 999_000) == 100
+    assert burn_centi(0, 1000, 999_000) == 0
+    assert burn_centi(5, 1000, 999_000) == 500
+}
+
+test "gate passes at the limit and fails just past it" {
+    assert judge(group(1000, 1), policy(0, 1)) == .Pass
+    assert judge(group(999, 1), policy(0, 1)) == .Breach
+}
+
+test "missing evidence is never a pass" {
+    assert judge(group(0, 0), policy(0, 0)) == .NoData
+    assert judge(group(10, 0), policy(0, 11)) == .NoData
+    assert judge(group(10, 0), policy(300, 1)) == .NoData
+}
+
+test "latency gate" {
+    let g = Group { route: "/", total: 3, errors: 0, ms: [10, 20, 301] }
+    assert judge(g, policy(301, 1)) == .Pass
+    assert judge(g, policy(300, 1)) == .Breach
+}
+
+test "terminal escapes in a route are neutralised" {
+    assert printable("/a\x1b[31m") == "/a?[31m"
+}
+
+test "percentile is a sample with enough samples at or below it" (seed: u64, mut random: std.Tape) {
+    let xs: Vec<u64> = []
+    for _ in 0..(random.pick(200) + 1) { xs.push(random.pick(5000)) }
+    xs.sort()
+    let pct = random.pick(100) + 1
+    let .Some(p) = percentile(xs, pct) else { assert false; return }
+    let at_or_below: u64 = 0
+    for x in xs { if x <= p { at_or_below += 1 } }
+    assert xs.contains(p)
+    assert at_or_below * 100 >= xs.len() * pct
+}
+
+test "the rounded burn rate agrees with the exact budget" (seed: u64, mut random: std.Tape) {
+    let total = random.pick(1_000_000) + 1
+    let errors = random.pick(total + 1)
+    let target = random.pick(PPM)
+    let over = errors * PPM > total * (PPM - target)
+    assert (burn_centi(errors, total, target) > 100) == over
+}
+
+test "any text at all is summarised without a trap" (seed: u64, mut random: std.Tape) {
+    provide { std.sys.Random.Fixed } {
+        let text = random.utf8(300)
+        let s = summarize(text)?
+        assert s.all.errors <= s.all.total
+    }
+}
+
+priv const LOG: str = "{\"path\":\"/ok\",\"status\":200,\"ms\":10}\n{\"path\":\"/pay/1\",\"status\":500,\"ms\":90}\n{\"path\":\"/pay/2\",\"status\":404,\"ms\":20}\nnoise\n"
+
+test "main fails the build on a breach and names the worst route first" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        std.sys.write_text("/a.log", LOG)?
+        use_args(["/a.log"])
+        assert main() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("BREACH")
+        assert out.contains("1 unreadable lines skipped")
+        assert out.find("/pay/:id")? < out.find("/ok")?
+    }
+}
+
+test "main reads stdin and prints JSON" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.feed_text("{\"path\":\"/ok\",\"status\":200}\n")
+        use_args(["--json", "-"])
+        assert main() == 0
+        let r: ReportJson = std.json.decode(std.sys.Stdio.Capture.stdout_text()?)?
+        assert r.verdict == "PASS" && r.total.requests == 1 && r.total.p95_ms is .None
+    }
+}
+
+test "an empty log exits 2 and claims no availability" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        use_args(["-"])
+        assert main() == 2
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("NO DATA  availability n/a")
+    }
+}
+
+test "main refuses an impossible target and a missing file" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        use_args(["--slo", "100", "/a.log"])
+        assert main() == 2
+        use_args(["/none.log"])
+        assert main() == 2
+    }
+}
+
+priv fn use_args(args: Vec<str>) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.clear_args()
+    for a in args { std.sys.Env.Test.push_arg(a) }
+}
